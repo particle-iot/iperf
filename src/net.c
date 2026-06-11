@@ -444,10 +444,7 @@ Nrecv(int fd, char *buf, size_t count, int prot, int sock_opt)
     }
 
     while (nleft > 0) {
-        if (sock_opt)
-            r = recv(fd, buf, nleft, sock_opt);
-        else
-            r = read(fd, buf, nleft);
+        r = recv(fd, buf, nleft, sock_opt);
 
         if (r < 0) {
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
@@ -523,10 +520,7 @@ Nrecv_no_select(int fd, char *buf, size_t count, int prot, int sock_opt)
     register size_t nleft = count;
 
     while (nleft > 0) {
-        if (sock_opt)
-            r = recv(fd, buf, nleft, sock_opt);
-        else
-            r = read(fd, buf, nleft);
+        r = recv(fd, buf, nleft, sock_opt);
 
         if (r < 0) {
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
@@ -652,7 +646,7 @@ Nwrite(int fd, const char *buf, size_t count, int prot)
     register size_t nleft = count;
 
     while (nleft > 0) {
-	r = write(fd, buf, nleft);
+	r = send(fd, buf, nleft, 0);
 	if (r < 0) {
 	    switch (errno) {
 		case EINTR:

@@ -362,6 +362,12 @@ struct iperf_test
     int       json_stream_full_output;          /* --json-stream-full-output */
     void      (*json_callback) (struct iperf_test *, char *); /* allow user apps to receive the
                                                 JSON strings,instead of writing them to the output file */
+    int       (*output_callback)(struct iperf_test *, void *, const char *, va_list); /* printf-like output
+                                                callback replacing the FILE based output entirely, for
+                                                platforms without stdio support (IPERF_OUTPUT_CALLBACK_ONLY) */
+    void      *output_callback_ctx;             /* context argument for output_callback */
+    void      *exit_jmp_buf;                    /* jmp_buf to longjmp() to instead of calling exit()
+                                                (IPERF_NO_EXIT) */
     int	      zerocopy;                         /* -Z option - use sendfile */
     int       debug;				/* -d option - enable debug */
     enum      debug_level debug_level;          /* -d option option - level of debug messages to show */

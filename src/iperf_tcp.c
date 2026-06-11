@@ -336,11 +336,15 @@ iperf_tcp_listen(struct iperf_test *test)
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
-	errno = saved_errno;
-	i_errno = IESETBUF;
-	return -1;
+	if (errno != ENOPROTOOPT && errno != EOPNOTSUPP) {
+	    saved_errno = errno;
+	    close(s);
+	    errno = saved_errno;
+	    i_errno = IESETBUF;
+	    return -1;
+	}
+	/* Socket buffer sizes are not supported, cannot read back */
+	sndbuf_actual = 0;
     }
     if (test->debug) {
 	printf("SNDBUF is %u, expecting %u\n", sndbuf_actual, test->settings->socket_bufsize);
@@ -354,11 +358,15 @@ iperf_tcp_listen(struct iperf_test *test)
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
-	errno = saved_errno;
-	i_errno = IESETBUF;
-	return -1;
+	if (errno != ENOPROTOOPT && errno != EOPNOTSUPP) {
+	    saved_errno = errno;
+	    close(s);
+	    errno = saved_errno;
+	    i_errno = IESETBUF;
+	    return -1;
+	}
+	/* Socket buffer sizes are not supported, cannot read back */
+	rcvbuf_actual = 0;
     }
     if (test->debug) {
 	printf("RCVBUF is %u, expecting %u\n", rcvbuf_actual, test->settings->socket_bufsize);

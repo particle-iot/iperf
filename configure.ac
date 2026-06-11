@@ -265,6 +265,12 @@ AC_CHECK_FUNCS([sendfile])
 # connections.
 AC_CHECK_FUNCS([getline])
 
+# Check for mmap support, used for the stream buffers.
+AC_CHECK_FUNCS([mmap])
+
+# Check for getentropy support, used for randomizing the stream buffers.
+AC_CHECK_FUNCS([getentropy])
+
 # Check for packet pacing socket option (Linux only for now).
 AC_CACHE_CHECK([SO_MAX_PACING_RATE socket option],
 [iperf3_cv_header_so_max_pacing_rate],

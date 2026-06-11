@@ -176,7 +176,11 @@ iperf_udp_recv(struct iperf_stream *sp)
                     /* There's a gap so count that as a loss. */
 		    sp->cnt_error += (pcount - 1) - sp->packet_count;
                     if (test->debug_level >= DEBUG_LEVEL_INFO)
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+                        iperf_output(test, "LOST %" PRIu64 " PACKETS - received packet %" PRIu64 " but expected sequence %" PRIu64 " on stream %d\n", (pcount - sp->packet_count + 1), pcount, sp->packet_count + 1, sp->socket);
+#else
                         fprintf(stderr, "LOST %" PRIu64 " PACKETS - received packet %" PRIu64 " but expected sequence %" PRIu64 " on stream %d\n", (pcount - sp->packet_count + 1), pcount, sp->packet_count + 1, sp->socket);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 		}
                 /* Update the highest sequence number seen so far. */
 		sp->packet_count = pcount;
@@ -199,7 +203,11 @@ iperf_udp_recv(struct iperf_stream *sp)
 
                 /* Log the out-of-order packet */
                 if (test->debug_level >= DEBUG_LEVEL_INFO)
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+                    iperf_output(test, "OUT OF ORDER - received packet %" PRIu64 " but expected sequence %" PRIu64 " on stream %d\n", pcount, sp->packet_count + 1, sp->socket);
+#else
                     fprintf(stderr, "OUT OF ORDER - received packet %" PRIu64 " but expected sequence %" PRIu64 " on stream %d\n", pcount, sp->packet_count + 1, sp->socket);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 	    }
 
             /*
@@ -395,8 +403,12 @@ iperf_udp_buffercheck(struct iperf_test *test, int s)
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
-	i_errno = IESETBUF;
-	return -1;
+	if (errno != ENOPROTOOPT && errno != EOPNOTSUPP) {
+	    i_errno = IESETBUF;
+	    return -1;
+	}
+	/* Socket buffer sizes are not supported, cannot read back */
+	sndbuf_actual = 0;
     }
     if (test->debug) {
 	printf("SNDBUF is %u, expecting %u\n", sndbuf_actual, test->settings->socket_bufsize);
@@ -405,7 +417,7 @@ iperf_udp_buffercheck(struct iperf_test *test, int s)
 	i_errno = IESETBUF2;
 	return -1;
     }
-    if (test->settings->blksize > sndbuf_actual) {
+    if (sndbuf_actual > 0 && test->settings->blksize > sndbuf_actual) {
 	char str[WARN_STR_LEN];
 	snprintf(str, sizeof(str),
 		 "Block size %d > sending socket buffer size %d",
@@ -417,8 +429,12 @@ iperf_udp_buffercheck(struct iperf_test *test, int s)
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
-	i_errno = IESETBUF;
-	return -1;
+	if (errno != ENOPROTOOPT && errno != EOPNOTSUPP) {
+	    i_errno = IESETBUF;
+	    return -1;
+	}
+	/* Socket buffer sizes are not supported, cannot read back */
+	rcvbuf_actual = 0;
     }
     if (test->debug) {
 	printf("RCVBUF is %u, expecting %u\n", rcvbuf_actual, test->settings->socket_bufsize);
@@ -427,7 +443,7 @@ iperf_udp_buffercheck(struct iperf_test *test, int s)
 	i_errno = IESETBUF2;
 	return -1;
     }
-    if (test->settings->blksize > rcvbuf_actual) {
+    if (rcvbuf_actual > 0 && test->settings->blksize > rcvbuf_actual) {
 	char str[WARN_STR_LEN];
 	snprintf(str, sizeof(str),
 		 "Block size %d > receiving socket buffer size %d",

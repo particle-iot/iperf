@@ -47,9 +47,12 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#if defined(HAVE_MMAP)
 #include <sys/mman.h>
+#endif /* HAVE_MMAP */
 #include <sys/stat.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -119,13 +122,21 @@ usage()
 void
 usage_long(FILE *f)
 {
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+    (void) f;
+#else
     fprintf(f, usage_longstr, DEFAULT_NO_MSG_RCVD_TIMEOUT, UDP_RATE / (1024*1024), DEFAULT_PACING_TIMER, DURATION, DEFAULT_TCP_BLKSIZE / 1024, DEFAULT_UDP_BLKSIZE);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 }
 
 
 void warning(const char *str)
 {
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+    (void) str;
+#else
     fprintf(stderr, "warning: %s\n", str);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 }
 
 
@@ -711,6 +722,33 @@ void
 iperf_set_test_json_callback(struct iperf_test *ipt, void (*callback)(struct iperf_test *, char *))
 {
     ipt->json_callback = callback;
+}
+
+void
+iperf_set_test_output_callback(struct iperf_test *ipt, iperf_output_callback_t callback, void *ctx)
+{
+    ipt->output_callback = callback;
+    ipt->output_callback_ctx = ctx;
+}
+
+void
+iperf_set_test_exit_jmp_buf(struct iperf_test *ipt, jmp_buf *buf)
+{
+    ipt->exit_jmp_buf = buf;
+}
+
+int
+iperf_output(struct iperf_test *test, const char *format, ...)
+{
+    va_list argp;
+    int r;
+
+    if (test == NULL || test->output_callback == NULL)
+	return 0;
+    va_start(argp, format);
+    r = (test->output_callback)(test, test->output_callback_ctx, format, argp);
+    va_end(argp);
+    return r;
 }
 
 int
@@ -1807,7 +1845,9 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 		usage_long(stdout);
 		exit(0);
             default:
+#if !defined(IPERF_OUTPUT_CALLBACK_ONLY)
                 fprintf(stderr, "\n");
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
                 usage();
                 exit(1);
         }
@@ -3053,7 +3093,7 @@ JSON_read(int fd, int max_size)
                             json = cJSON_Parse(str);
                         }
                         else {
-                            snprintf(msg_buf, sizeof(msg_buf), "JSON size of data read does not correspond to offered length - expected %d bytes but received %d; errno=%d", hsize, rc, errno);
+                            snprintf(msg_buf, sizeof(msg_buf), "JSON size of data read does not correspond to offered length - expected %" PRIu32 " bytes but received %d; errno=%d", hsize, rc, errno);
                             warning(msg_buf);
                         }
 	            }
@@ -3066,7 +3106,7 @@ JSON_read(int fd, int max_size)
             }
 	}
 	else {
-            snprintf(msg_buf, sizeof(msg_buf), "JSON data length overflow - %d bytes JSON size is not allowed", hsize);
+            snprintf(msg_buf, sizeof(msg_buf), "JSON data length overflow - %" PRIu32 " bytes JSON size is not allowed", hsize);
 	    warning(msg_buf);
 	}
     }
@@ -3099,7 +3139,11 @@ JSONStream_Output(struct iperf_test * test, const char * event_name, cJSON * obj
         if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
             perror("iperf_json_finish: pthread_mutex_lock");
         }
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+        iperf_output(test, "%s\n", str);
+#else
         fprintf(test->outfile, "%s\n", str);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
         if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
             perror("iperf_json_finish: pthread_mutex_unlock");
         }
@@ -4764,8 +4808,12 @@ iperf_free_stream(struct iperf_stream *sp)
     struct iperf_interval_results *irp, *nirp;
 
     /* XXX: need to free interval list too! */
+#if defined(HAVE_MMAP)
     munmap(sp->buffer, sp->test->settings->blksize);
     close(sp->buffer_fd);
+#else
+    free(sp->buffer);
+#endif /* HAVE_MMAP */
     if (sp->diskfile_fd >= 0)
 	close(sp->diskfile_fd);
     for (irp = TAILQ_FIRST(&sp->result->interval_results); irp != NULL; irp = nirp) {
@@ -4786,6 +4834,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     int ret = 0;
     int size;
 
+#if defined(HAVE_MMAP)
     char template[1024];
     if (test->tmp_template) {
         snprintf(template, sizeof(template) / sizeof(char), "%s", test->tmp_template);
@@ -4807,6 +4856,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         }
         snprintf(template, sizeof(template) / sizeof(char), "%s/iperf3.XXXXXX", tempdir);
     }
+#endif /* HAVE_MMAP */
 
     sp = (struct iperf_stream *) malloc(sizeof(struct iperf_stream));
     if (!sp) {
@@ -4829,7 +4879,16 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     memset(sp->result, 0, sizeof(struct iperf_stream_result));
     TAILQ_INIT(&sp->result->interval_results);
 
+    size = test->settings->blksize;
+    if (test->protocol->id == Pudp && test->settings->gso && (size < test->settings->gso_bf_size))
+        size = test->settings->gso_bf_size;
+    if (test->protocol->id == Pudp && test->settings->gro && (size < test->settings->gro_bf_size))
+        size = test->settings->gro_bf_size;
+    if (sp->test->debug)
+        printf("Buffer %d bytes\n", size);
+
     /* Create and randomize the buffer */
+#if defined(HAVE_MMAP)
     sp->buffer_fd = mkstemp(template);
     if (sp->buffer_fd == -1) {
         i_errno = IECREATESTREAM;
@@ -4843,13 +4902,6 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         free(sp);
         return NULL;
     }
-    size = test->settings->blksize;
-    if (test->protocol->id == Pudp && test->settings->gso && (size < test->settings->gso_bf_size))
-        size = test->settings->gso_bf_size;
-    if (test->protocol->id == Pudp && test->settings->gro && (size < test->settings->gro_bf_size))
-        size = test->settings->gro_bf_size;
-    if (sp->test->debug)
-        printf("Buffer %d bytes\n", size);
     if (ftruncate(sp->buffer_fd, size) < 0) {
         i_errno = IECREATESTREAM;
         free(sp->result);
@@ -4863,6 +4915,16 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         free(sp);
         return NULL;
     }
+#else
+    sp->buffer_fd = -1;
+    sp->buffer = (char *) malloc(size);
+    if (sp->buffer == NULL) {
+        i_errno = IECREATESTREAM;
+        free(sp->result);
+        free(sp);
+        return NULL;
+    }
+#endif /* HAVE_MMAP */
     sp->pending_size = 0;
 
     /* Set socket */
@@ -4875,7 +4937,11 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
 	sp->diskfile_fd = open(test->diskfile_name, sender ? O_RDONLY : (O_WRONLY|O_CREAT|O_TRUNC), S_IRUSR|S_IWUSR);
 	if (sp->diskfile_fd == -1) {
 	    i_errno = IEFILE;
+#if defined(HAVE_MMAP)
             munmap(sp->buffer, sp->test->settings->blksize);
+#else
+            free(sp->buffer);
+#endif /* HAVE_MMAP */
             free(sp->result);
             free(sp);
 	    return NULL;
@@ -4894,8 +4960,12 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         ret = readentropy(sp->buffer, test->settings->blksize);
 
     if ((ret < 0) || (iperf_init_stream(sp, test) < 0)) {
+#if defined(HAVE_MMAP)
         close(sp->buffer_fd);
         munmap(sp->buffer, sp->test->settings->blksize);
+#else
+        free(sp->buffer);
+#endif /* HAVE_MMAP */
         free(sp->result);
         free(sp);
         return NULL;
@@ -4945,7 +5015,9 @@ iperf_common_sockopts(struct iperf_test *test, int s)
 int
 iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
 {
+#if defined(HAVE_DONT_FRAGMENT)
     int opt;
+#endif /* HAVE_DONT_FRAGMENT */
     socklen_t len;
 
     len = sizeof(struct sockaddr_storage);
@@ -4998,6 +5070,15 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
 #endif /* IP_MTU_DISCOVER */
     }
 #endif /* HAVE_DONT_FRAGMENT */
+
+#ifdef SO_RCVTIMEO
+    if (test->protocol->id == Ptcp) {
+        struct timeval tv;
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        setsockopt(sp->socket, SOL_SOCKET, SO_RCVTIMEO, (struct timeval *)&tv, sizeof(struct timeval));
+    }
+#endif /* SO_RCVTIMEO */
 
     return 0;
 }
@@ -5346,7 +5427,11 @@ iperf_json_finish(struct iperf_test *test)
                 if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
                     perror("iperf_json_finish: pthread_mutex_lock");
                 }
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+                iperf_output(test, "%s\n", test->json_output_string);
+#else
                 fprintf(test->outfile, "%s\n", test->json_output_string);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
                 if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
                     perror("iperf_json_finish: pthread_mutex_unlock");
                 }
@@ -5486,7 +5571,11 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
      */
     if (test->role == 'c') {
 	if (ct) {
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+            r0 = iperf_output(test, "%s", ct);
+#else
             r0 = fprintf(test->outfile, "%s", ct);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
             if (r0 < 0) {
                 r = r0;
                 goto bottom;
@@ -5494,7 +5583,11 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
             r += r0;
 	}
 	if (test->title) {
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+	    r0 = iperf_output(test, "%s:  ", test->title);
+#else
 	    r0 = fprintf(test->outfile, "%s:  ", test->title);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
             if (r0 < 0) {
                 r = r0;
                 goto bottom;
@@ -5502,7 +5595,11 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
             r += r0;
         }
 	va_start(argp, format);
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+	r0 = test->output_callback != NULL ? (test->output_callback)(test, test->output_callback_ctx, format, argp) : 0;
+#else
 	r0 = vfprintf(test->outfile, format, argp);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 	va_end(argp);
         if (r0 < 0) {
             r = r0;
@@ -5530,7 +5627,11 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
             }
             r += r0;
         }
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+	iperf_output(test, "%s", linebuffer);
+#else
 	fprintf(test->outfile, "%s", linebuffer);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 
 	if (test->role == 's' && iperf_get_test_get_server_output(test)) {
 	    struct iperf_textline *l = (struct iperf_textline *) malloc(sizeof(struct iperf_textline));
@@ -5559,7 +5660,11 @@ iflush(struct iperf_test *test)
         perror("iflush: pthread_mutex_lock");
     }
 
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+    rc2 = 0;
+#else
     rc2 = fflush(test->outfile);
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 
     rc = pthread_mutex_unlock(&(test->print_mutex));
     if (rc != 0) {

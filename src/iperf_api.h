@@ -41,10 +41,12 @@ extern "C" { /* open extern "C" */
  * Atomic types highly desired, but if not, we approximate what we need
  * with normal integers and warn.
  */
-#ifdef HAVE_STDATOMIC_H
+#if defined(HAVE_STDATOMIC_H) && !defined(__cplusplus)
 #include <stdatomic.h>
 #else
+#ifndef __cplusplus
 #warning "No <stdatomic.h> available"
+#endif // __cplusplus
 typedef u_int64_t atomic_uint_fast64_t;
 #endif // HAVE_STDATOMIC_H
 
@@ -206,6 +208,10 @@ void	iperf_set_test_json_output( struct iperf_test* ipt, int json_output );
 void	iperf_set_test_json_stream( struct iperf_test* ipt, int json_stream );
 void	iperf_set_test_json_stream_full_output( struct iperf_test* ipt, int json_stream_full_output );
 void    iperf_set_test_json_callback(struct iperf_test *ipt, void (*callback)(struct iperf_test *, char *));
+typedef int (*iperf_output_callback_t)(struct iperf_test *ipt, void *ctx, const char *format, va_list argp);
+void    iperf_set_test_output_callback(struct iperf_test *ipt, iperf_output_callback_t callback, void *ctx);
+int     iperf_output(struct iperf_test *ipt, const char *format, ...) __attribute__((format(printf,2,3)));
+void    iperf_set_test_exit_jmp_buf(struct iperf_test *ipt, jmp_buf *buf);
 int	iperf_has_zerocopy( void );
 void	iperf_set_test_zerocopy( struct iperf_test* ipt, int zerocopy );
 void	iperf_set_test_get_server_output( struct iperf_test* ipt, int get_server_output );
