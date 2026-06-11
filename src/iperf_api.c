@@ -2777,13 +2777,15 @@ send_results(struct iperf_test *test)
 
 		/* Allocate and build it up from the component lines */
 		char *output = calloc(buflen + 1, 1);
-		TAILQ_FOREACH(t, &(test->server_output_list), textlineentries) {
-		    strncat(output, t->line, buflen);
-		    buflen -= strlen(t->line);
-		}
+		if (output != NULL) {
+		    TAILQ_FOREACH(t, &(test->server_output_list), textlineentries) {
+			strncat(output, t->line, buflen);
+			buflen -= strlen(t->line);
+		    }
 
-		cJSON_AddStringToObject(j, "server_output_text", output);
-        free(output);
+		    cJSON_AddStringToObject(j, "server_output_text", output);
+		    free(output);
+		}
 	    }
 	}
 
@@ -5072,7 +5074,7 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
 #endif /* HAVE_DONT_FRAGMENT */
 
 #ifdef SO_RCVTIMEO
-    if (test->protocol->id == Ptcp) {
+    {
         struct timeval tv;
         tv.tv_sec = 1;
         tv.tv_usec = 0;
@@ -5635,8 +5637,14 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
 
 	if (test->role == 's' && iperf_get_test_get_server_output(test)) {
 	    struct iperf_textline *l = (struct iperf_textline *) malloc(sizeof(struct iperf_textline));
-	    l->line = strdup(linebuffer);
-	    TAILQ_INSERT_TAIL(&(test->server_output_list), l, textlineentries);
+	    if (l != NULL) {
+		l->line = strdup(linebuffer);
+		if (l->line != NULL) {
+		    TAILQ_INSERT_TAIL(&(test->server_output_list), l, textlineentries);
+		} else {
+		    free(l);
+		}
+	    }
 	}
     }
 

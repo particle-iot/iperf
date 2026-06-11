@@ -270,9 +270,20 @@ iperf_handle_message_server(struct iperf_test *test)
             cpu_util(test->cpu_util);
             test->stats_callback(test);
             SLIST_FOREACH(sp, &test->streams, streams) {
+                sp->done = 1;
+                if (sp->thread_created == 1) {
+                    if (sp->socket > -1) {
+                        shutdown(sp->socket, SHUT_RDWR);
+                    }
+                    pthread_cancel(sp->thr);
+                    pthread_join(sp->thr, NULL);
+                    sp->thread_created = 0;
+                }
+            }
+            /* Streams are closed in cleanup_server() after the results are exchanged and displayed */
+            SLIST_FOREACH(sp, &test->streams, streams) {
                 FD_CLR(sp->socket, &test->read_set);
                 FD_CLR(sp->socket, &test->write_set);
-                close(sp->socket);
             }
             test->reporter_callback(test);
             if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
@@ -299,6 +310,17 @@ iperf_handle_message_server(struct iperf_test *test)
 
             // XXX: Remove this line below!
 	    iperf_err(test, "the client has terminated");
+            SLIST_FOREACH(sp, &test->streams, streams) {
+                sp->done = 1;
+                if (sp->thread_created == 1) {
+                    if (sp->socket > -1) {
+                        shutdown(sp->socket, SHUT_RDWR);
+                    }
+                    pthread_cancel(sp->thr);
+                    pthread_join(sp->thr, NULL);
+                    sp->thread_created = 0;
+                }
+            }
             SLIST_FOREACH(sp, &test->streams, streams) {
                 FD_CLR(sp->socket, &test->read_set);
                 FD_CLR(sp->socket, &test->write_set);
@@ -334,15 +356,27 @@ server_timer_proc(TimerClientData client_data, struct iperf_time *nowP)
             Nwrite(test->ctrl_sck, (char*) &err, sizeof(err), Ptcp);
         };
     }
+    /* Stop outstanding threads before closing their sockets and freeing the streams */
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        sp->done = 1;
+        if (sp->thread_created == 1) {
+            if (sp->socket > -1) {
+                shutdown(sp->socket, SHUT_RDWR);
+            }
+            pthread_cancel(sp->thr);
+            pthread_join(sp->thr, NULL);
+            sp->thread_created = 0;
+        }
+    }
     /* Free streams */
     while (!SLIST_EMPTY(&test->streams)) {
         sp = SLIST_FIRST(&test->streams);
+        SLIST_REMOVE_HEAD(&test->streams, streams);
         if (sp->socket != -1) {
-            SLIST_REMOVE_HEAD(&test->streams, streams);
             close(sp->socket);
             sp->socket = -1;
-            iperf_free_stream(sp);
         }
+        iperf_free_stream(sp);
     }
     close(test->ctrl_sck);
     test->ctrl_sck = -1;
