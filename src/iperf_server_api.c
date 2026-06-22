@@ -273,7 +273,7 @@ iperf_handle_message_server(struct iperf_test *test)
                 sp->done = 1;
                 if (sp->thread_created == 1) {
                     if (sp->socket > -1) {
-                        shutdown(sp->socket, SHUT_RDWR);
+                        IPERF_STREAM_CANCEL_SHUTDOWN(sp);
                     }
                     pthread_cancel(sp->thr);
                     pthread_join(sp->thr, NULL);
@@ -314,7 +314,7 @@ iperf_handle_message_server(struct iperf_test *test)
                 sp->done = 1;
                 if (sp->thread_created == 1) {
                     if (sp->socket > -1) {
-                        shutdown(sp->socket, SHUT_RDWR);
+                        IPERF_STREAM_CANCEL_SHUTDOWN(sp);
                     }
                     pthread_cancel(sp->thr);
                     pthread_join(sp->thr, NULL);
@@ -361,7 +361,7 @@ server_timer_proc(TimerClientData client_data, struct iperf_time *nowP)
         sp->done = 1;
         if (sp->thread_created == 1) {
             if (sp->socket > -1) {
-                shutdown(sp->socket, SHUT_RDWR);
+                IPERF_STREAM_CANCEL_SHUTDOWN(sp);
             }
             pthread_cancel(sp->thr);
             pthread_join(sp->thr, NULL);
@@ -514,7 +514,7 @@ cleanup_server(struct iperf_test *test)
         sp->done = 1;
         if (sp->thread_created == 1) {
             if (sp->socket > -1) {
-                shutdown(sp->socket, SHUT_RDWR);
+                IPERF_STREAM_CANCEL_SHUTDOWN(sp);
             }
             rc = pthread_cancel(sp->thr);
             if (rc != 0 && rc != ESRCH) {

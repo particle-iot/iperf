@@ -780,7 +780,7 @@ iperf_run_client(struct iperf_test * test)
                         sp->done = 1;
                         if (sp->thread_created == 1) {
                             if (sp->socket > -1) {
-                                shutdown(sp->socket, SHUT_RDWR);
+                                IPERF_STREAM_CANCEL_SHUTDOWN(sp);
                             }
                             rc = pthread_cancel(sp->thr);
                             if (rc != 0 && rc != ESRCH) {
@@ -824,7 +824,7 @@ iperf_run_client(struct iperf_test * test)
             sp->done = 1;
             if (sp->thread_created == 1) {
                 if (sp->socket > -1) {
-                    shutdown(sp->socket, SHUT_RDWR);
+                    IPERF_STREAM_CANCEL_SHUTDOWN(sp);
                 }
                 rc = pthread_cancel(sp->thr);
                 if (rc != 0 && rc != ESRCH) {
@@ -874,7 +874,7 @@ iperf_run_client(struct iperf_test * test)
         int rc;
         if (sp->thread_created == 1) {
             if (sp->socket > -1) {
-                shutdown(sp->socket, SHUT_RDWR);
+                IPERF_STREAM_CANCEL_SHUTDOWN(sp);
             }
             rc = pthread_cancel(sp->thr);
             if (rc != 0 && rc != ESRCH) {
