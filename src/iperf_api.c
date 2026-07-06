@@ -104,11 +104,10 @@ static int send_results(struct iperf_test *test);
 static int get_results(struct iperf_test *test);
 static int diskfile_send(struct iperf_stream *sp);
 static int diskfile_recv(struct iperf_stream *sp);
-static int JSON_write(int fd, cJSON *json);
+static int JSON_write(struct iperf_test *test, int fd, cJSON *json);
 static void print_interval_results(struct iperf_test *test, struct iperf_stream *sp, cJSON *json_interval_streams);
 static cJSON *JSON_read(int fd, int max_size);
 static int JSONStream_Output(struct iperf_test *test, const char* event_name, cJSON* obj);
-
 
 /*************************** Print usage functions ****************************/
 
@@ -2261,8 +2260,16 @@ iperf_send_mt(struct iperf_stream *sp)
         if (multisend > 1 && test->settings->blocks != 0 && test->blocks_sent >= test->settings->blocks)
             break;
         if ((r = sp->snd(sp)) < 0) {
-            if (r == NET_SOFTERROR)
+            if (r == NET_SOFTERROR) {
+#if defined(IPERF_LWIP)
+                /* On lwIP, SO_SNDTIMEO makes send() non-blocking (returns
+                 * EWOULDBLOCK immediately). Without a yield, the worker thread
+                 * spins and starves the main thread. Yield briefly. */
+                struct timespec ts = { 0, 1000000 }; /* 1ms */
+                nanosleep(&ts, NULL);
+#endif
                 break;
+            }
             i_errno = IESTREAMWRITE;
             return r;
         }
@@ -2298,7 +2305,6 @@ iperf_recv_mt(struct iperf_stream *sp)
 		i_errno = IESTREAMREAD;
 		return r;
 	    }
-            
             /* Collect statistics only if receive did not timeout (e.g. `Nread()` may timeout).
              * This is also important for `--rcv-timeout` to work properly.
              */
@@ -2558,7 +2564,7 @@ send_parameters(struct iperf_test *test)
 	    cJSON_free(str);
 	}
 
-	if (JSON_write(test->ctrl_sck, j) < 0) {
+       if (JSON_write(test, test->ctrl_sck, j) < 0) {
 	    i_errno = IESENDPARAMS;
 	    r = -1;
 	}
@@ -2633,6 +2639,17 @@ get_parameters(struct iperf_test *test)
 	    test->settings->socket_bufsize = j_p->valueint;
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "len", cJSON_Number)) != NULL)
 	    test->settings->blksize = j_p->valueint;
+#if defined(IPERF_MAX_BLKSIZE)
+       /* Cap the client-requested block size to what this device can actually
+        * allocate. Standard iperf3 clients default to a 128 KB block for TCP,
+        * and iperf_new_stream() mallocs a buffer of exactly blksize - on a
+        * RAM-constrained device that allocation can never succeed and every TCP
+        * test dies with IECREATESTREAM. For TCP (a byte stream) sending/receiving
+        * in smaller chunks is semantically identical. UDP block sizes are already
+        * MTU-bounded and unaffected by a cap this large. */
+       if (test->settings->blksize > IPERF_MAX_BLKSIZE)
+           test->settings->blksize = IPERF_MAX_BLKSIZE;
+#endif /* IPERF_MAX_BLKSIZE */
 
 	/* Accept UDP GSO/GRO settings provided by the client */
 	/* Always accept these fields to allow server to use GSO/GRO based on its own support */
@@ -2827,10 +2844,10 @@ send_results(struct iperf_test *test)
 		printf("send_results\n%s\n", str);
                 cJSON_free(str);
 	    }
-	    if (r == 0 && JSON_write(test->ctrl_sck, j) < 0) {
+           if (r == 0 && JSON_write(test, test->ctrl_sck, j) < 0) {
 		i_errno = IESENDRESULTS;
 		r = -1;
-	    }
+           } 
 	}
 	cJSON_Delete(j);
     }
@@ -3008,6 +3025,15 @@ get_results(struct iperf_test *test)
 		    /* Look for JSON.  If we find it, grab the object so it doesn't get deleted. */
 		    j_server_output = cJSON_DetachItemFromObject(j, "server_output_json");
 		    if (j_server_output != NULL) {
+#if defined(IPERF_JSON_NO_INTERVALS)
+                       /* Totals-only mode: the remote server (stock iperf3) sends its
+                        * full per-interval history - by far the largest part of its
+                        * JSON. Keeping it bloats json_top and makes the final
+                        * cJSON_Print need a contiguous buffer we don't have on a
+                        * ~20 KB heap. Drop it; "start"/"end" totals are retained,
+                        * matching what we do for our own intervals. */
+                       cJSON_DeleteItemFromObject(j_server_output, "intervals");
+#endif /* IPERF_JSON_NO_INTERVALS */
 			test->json_server_output = j_server_output;
 		    }
 		    else {
@@ -3034,23 +3060,25 @@ get_results(struct iperf_test *test)
 /*************************************************************/
 
 static int
-JSON_write(int fd, cJSON *json)
+JSON_write(struct iperf_test *test, int fd, cJSON *json)
 {
     uint32_t hsize, nsize;
     char *str;
     int r = 0;
 
     str = cJSON_PrintUnformatted(json);
-    if (str == NULL)
+    if (str == NULL) {
 	r = -1;
-    else {
+    } else {
 	hsize = strlen(str);
 	nsize = htonl(hsize);
-	if (Nwrite(fd, (char*) &nsize, sizeof(nsize), Ptcp) < 0)
+       if (Nwrite(fd, (char*) &nsize, sizeof(nsize), Ptcp) < 0) {
 	    r = -1;
-	else {
-	    if (Nwrite(fd, str, hsize, Ptcp) < 0)
+       } else {
+           if (Nwrite(fd, str, hsize, Ptcp) < 0) {
 		r = -1;
+           } else {
+           }
 	}
 	cJSON_free(str);
     }
@@ -3439,6 +3467,36 @@ iperf_free_test(struct iperf_test *test)
     struct protocol *prot;
     struct iperf_stream *sp;
 
+    /* Close any sockets still open. On the client's error paths
+     * iperf_run_client() returns -1 without calling iperf_client_end(), so the
+     * control socket would otherwise leak - one lwIP netconn (plus buffers) per
+     * failed attempt, which exhausts the heap on a RAM-constrained device that
+     * retries many servers in a loop. The server paths (cleanup_server) already
+     * close+null these, so the guards make this a no-op there. */
+    /* Stream (data) sockets first: the early error returns in
+     * iperf_run_client() (before/at CREATE_STREAMS) skip both cleanup_and_fail
+     * and iperf_client_end, leaking the UDP/TCP data socket - observed as a
+     * udp_pcb that stays allocated after a failed attempt, pinning any
+     * datagrams still queued in its recvmbox (pbufs + netbufs). */
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        if (sp->socket > -1) {
+            close(sp->socket);
+            sp->socket = -1;
+        }
+    }
+    if (test->ctrl_sck >= 0) {
+        iperf_sync_close_socket(test->ctrl_sck);
+        test->ctrl_sck = -1;
+    }
+    if (test->listener >= 0) {
+        close(test->listener);
+        test->listener = -1;
+    }
+    if (test->prot_listener >= 0) {
+        close(test->prot_listener);
+        test->prot_listener = -1;
+    }
+
     /* Free streams */
     while (!SLIST_EMPTY(&test->streams)) {
         sp = SLIST_FIRST(&test->streams);
@@ -3537,6 +3595,20 @@ iperf_free_test(struct iperf_test *test)
     if (test->json_output_string) {
 	free(test->json_output_string);
 	test->json_output_string = NULL;
+    }
+
+    /* If iperf_json_finish() never ran (early error paths return -1 before
+     * reaching it), the whole cJSON tree is still live - free it here or it
+     * leaks ~10 KB per failed run. json_server_output is only attached to
+     * json_top inside iperf_json_finish() (which always nulls these pointers
+     * now, success or failure), so if json_top is still set here the two are
+     * guaranteed to be separate objects and both need deleting. */
+    if (test->json_top) {
+       if (test->json_server_output) {
+           cJSON_Delete(test->json_server_output);
+       }
+       cJSON_Delete(test->json_top);
+       test->json_top = test->json_start = test->json_connected = test->json_intervals = test->json_server_output = test->json_end = NULL;
     }
 
     /* Free output line buffers, if any (on the server only) */
@@ -3944,6 +4016,19 @@ iperf_print_intermediate(struct iperf_test *test)
      * The user can still opt in for all measurement data via the --json-stream-full-output option.
      */
     discard_json = test->json_stream == 1 && !test->json_stream_full_output && !(test->role == 's' && test->get_server_output);
+#if defined(IPERF_JSON_NO_INTERVALS)
+    /* Totals-only JSON: still emit json_start/json_end (the totals the host
+     * reads), but do NOT accumulate per-interval cJSON objects for the whole
+     * test. On a RAM-constrained device (~22 KB free) the per-second build-up
+     * exhausts the heap in ~10 s. Even a small bounded window is too costly here:
+     * cJSON_PrintUnformatted() needs a contiguous buffer the size of the whole
+     * output to render the results, and with a few KB free that allocation fails
+     * (returns NULL) and the results exchange dies. So drop intervals entirely -
+     * the interval object is created, populated, and cJSON_Delete()d below. */
+    if (test->json_output) {
+        discard_json = 1;
+    }
+#endif /* IPERF_JSON_NO_INTERVALS */
 
     if (test->json_output) {
         json_interval = cJSON_CreateObject();
@@ -5010,6 +5095,22 @@ iperf_common_sockopts(struct iperf_test *test, int s)
             }
         }
     }
+
+    /*
+     * Set receive/send timeouts on stream sockets so that worker threads
+     * blocked in recv()/send() will periodically time out and get a chance
+     * to check test->done / sp->done and exit cleanly.  Without this,
+     * pthread_cancel() (which is a no-op on this platform) cannot interrupt
+     * the blocked syscall, and pthread_join() in the control thread deadlocks.
+     */
+    {
+        struct timeval to;
+        to.tv_sec = 2;
+        to.tv_usec = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof(to));
+    }
+
     return 0;
 }
 
@@ -5414,15 +5515,56 @@ iperf_json_finish(struct iperf_test *test)
              * allocated on our behalf.  We keep our own copy
              * around.
              */
-            char *str = cJSON_Print(test->json_top);
+#if defined(IPERF_JSON_NO_INTERVALS)
+            /* Totals-only mode implies a heap too small for luxuries: the
+             * formatted rendering is roughly twice the unformatted size in
+             * whitespace alone, and cJSON's print buffer grows by doubling
+             * reallocs, so the transient peak is a multiple of the final
+             * string. Render unformatted (it parses identically), and keep
+             * cJSON's own buffer as the output string instead of strdup()ing
+             * another full copy at the moment of peak usage - this port does
+             * not install cJSON_InitHooks, so cJSON allocates from the same
+             * malloc that iperf_free_test() later free()s. */
+            char *str = cJSON_PrintUnformatted(test->json_top);
             if (str == NULL) {
+                /* Not enough contiguous memory to render the full tree.
+                 * The server output (attached above) is by far the largest
+                 * optional part; drop it and retry so the run's own totals
+                 * (start/end sums - what the host-side gate reads) still make
+                 * it out instead of the whole result being lost. Null the
+                 * detached-pointer too: the item was just freed as part of
+                 * json_top and must not be deleted again by any cleanup path. */
+                cJSON_DeleteItemFromObject(test->json_top, "server_output_json");
+                cJSON_DeleteItemFromObject(test->json_top, "server_output_text");
+                test->json_server_output = NULL;
+                str = cJSON_PrintUnformatted(test->json_top);
+            }
+#else
+            char *str = cJSON_Print(test->json_top);
+#endif /* IPERF_JSON_NO_INTERVALS */
+            if (str == NULL) {
+                /* cJSON_Print needs a large contiguous allocation (its print
+                 * buffer grows by doubling) and fails readily on a small,
+                 * fragmented heap. Still free the tree and null the pointers:
+                 * returning with json_top set leaks the entire tree (~10 KB per
+                 * failed run - iperf_free_test() does not free it either), and
+                 * json_server_output was already attached to json_top above so
+                 * it must not be freed separately by anyone else. */
+                cJSON_Delete(test->json_top);
+                test->json_top = test->json_start = test->json_connected = test->json_intervals = test->json_server_output = test->json_end = NULL;
                 return -1;
             }
+#if defined(IPERF_JSON_NO_INTERVALS)
+            test->json_output_string = str;
+#else
             test->json_output_string = strdup(str);
             cJSON_free(str);
             if (test->json_output_string == NULL) {
+                cJSON_Delete(test->json_top);
+                test->json_top = test->json_start = test->json_connected = test->json_intervals = test->json_server_output = test->json_end = NULL;
                 return -1;
             }
+#endif /* IPERF_JSON_NO_INTERVALS */
             if (test->json_callback != NULL) {
                 (test->json_callback)(test, test->json_output_string);
             } else {

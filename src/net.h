@@ -45,6 +45,7 @@ int getsockdomain(int sock);
 int parse_qos(const char *tos);
 int bind_to_device(int s, int domain, const char *bind_dev);
 void iperf_sync_close_socket(int sock);
+void iperf_tcp_linger_reset(int s);
 
 #define NET_SOFTERROR -1
 #define NET_HARDERROR -2

@@ -166,8 +166,17 @@ iperf_create_streams(struct iperf_test *test, int sender)
 #endif /* HAVE_TCP_CONGESTION */
 
         sp = iperf_new_stream(test, s, sender);
-        if (!sp)
+        if (!sp) {
+            /* The socket is not in test->streams yet, so no cleanup path can
+             * close it - do it here or it leaks. Worse than the fd itself: the
+             * server has already accepted this (UDP) stream and in reverse mode
+             * starts blasting data at it; with no reader the datagrams pile up
+             * in the pcb's recvmbox and pin pbufs until the pool is exhausted. */
+            int saved_errno = errno;
+            close(s);
+            errno = saved_errno;
             return -1;
+        }
 
         /* Perform the new stream callback */
         if (test->on_new_stream)
@@ -449,6 +458,22 @@ iperf_connect(struct iperf_test *test)
         return -1;
     }
 
+#if defined(SO_SNDTIMEO)
+    {
+        /* Bound control-channel sends. Control messages are tiny, so under
+         * normal conditions a send never waits; but when the stack is out of
+         * memory (pbuf pool pinned, heap exhausted) a blocking send on this
+         * socket never completes and the client thread hangs forever holding
+         * all of the test's resources - observed hung in
+         * iperf_set_send_state(IPERF_DONE) on an error path. With a timeout
+         * the send fails, the error propagates and the test cleans up. */
+        struct timeval snd_tv;
+        snd_tv.tv_sec = 10;
+        snd_tv.tv_usec = 0;
+        setsockopt(test->ctrl_sck, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    }
+#endif
+
 #if defined (HAVE_TCP_KEEPALIVE)
         // Set Control Connection TCP Keepalive (especially useful for long UDP test sessions)
         if (iperf_set_control_keepalive(test) < 0)
@@ -560,9 +585,38 @@ iperf_client_end(struct iperf_test *test)
     }
     struct iperf_stream *sp;
 
-    /* Close all stream sockets */
+    /* Cancel and join all worker threads before closing sockets.
+     * Without this, close() frees the socket netconn while worker threads
+     * are still in recv()/send() on the same socket, causing a use-after-free
+     * crash in lwIP (not thread-safe for cross-thread close). */
     SLIST_FOREACH(sp, &test->streams, streams) {
-        close(sp->socket);
+        sp->done = 1;
+        if (sp->thread_created == 1) {
+            if (sp->socket > -1) {
+                IPERF_STREAM_CANCEL_SHUTDOWN(sp);
+            }
+            int rc = pthread_cancel(sp->thr);
+            if (rc != 0 && rc != ESRCH) {
+                i_errno = IEPTHREADCANCEL;
+                errno = rc;
+                iperf_err(test, "iperf_client_end cancel - %s", iperf_strerror(i_errno));
+            }
+            rc = pthread_join(sp->thr, NULL);
+            if (rc != 0 && rc != ESRCH) {
+                i_errno = IEPTHREADJOIN;
+                errno = rc;
+                iperf_err(test, "iperf_client_end join - %s", iperf_strerror(i_errno));
+            }
+            sp->thread_created = 0;
+        }
+    }
+
+    /* Close all stream sockets (may already be closed if TEST_END path ran) */
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        if (sp->socket > -1) {
+            close(sp->socket);
+            sp->socket = -1;
+        }
     }
 
     /* show final summary */
@@ -578,11 +632,13 @@ iperf_client_end(struct iperf_test *test)
     if (test->ctrl_sck >= 0) {
         // Make sure all control messages are received by the server before the socket is closed
         iperf_sync_close_socket(test->ctrl_sck);
+        // Null it so iperf_free_test()'s catch-all close doesn't double-close
+        // (and potentially hit a reused fd).
+        test->ctrl_sck = -1;
     }
 
     return 0;
 }
-
 
 int
 iperf_run_client(struct iperf_test * test)
@@ -651,6 +707,21 @@ iperf_run_client(struct iperf_test * test)
 	iperf_time_now(&now);
 	timeout = tmr_timeout(&now);
 
+        // Ensure select() always has a timeout before the test starts.
+        // After TEST_RUNNING has been reached, the server drives state
+        // transitions (EXCHANGE_RESULTS, DISPLAY_RESULTS, etc.) and we
+        // must not kill the connection with a short timeout while waiting
+        // for those - TCP will retransmit as needed.
+        if (timeout == NULL) {
+            if (startup) {
+                used_timeout.tv_sec = 10;
+                used_timeout.tv_usec = 0;
+                timeout = &used_timeout;
+            }
+            // After startup, let select block until the server responds.
+            // TCP keepalive (if configured) will detect a dead connection.
+        }
+
         // In reverse active mode client ensures data is received
         if (test->state == TEST_RUNNING && rcv_timeout_us > 0) {
             timeout_us = -1;
@@ -681,7 +752,11 @@ iperf_run_client(struct iperf_test * test)
                     NULL,
                     timeout);
 #else
-	result = select(test->max_fd + 1, &read_set, &write_set, NULL, timeout);
+	result = select(test->max_fd + 1,
+	                &read_set,
+	                (test->state == TEST_RUNNING && !test->reverse) ? &write_set : NULL,
+	                NULL,
+	                timeout);
 #endif // __vxworks or __VXWORKS__
 	if (result < 0 && errno != EINTR) {
   	    i_errno = IESELECT;
@@ -704,6 +779,12 @@ iperf_run_client(struct iperf_test * test)
                 }
 
             }
+        } else if (result == 0 && startup) {
+            /* select() timed out waiting for server response before the test
+             * started. The server may have accepted the connection but is not
+             * responding (busy, dropped, etc.). Fail the test. */
+            i_errno = IECTRLREAD;
+            goto cleanup_and_fail;
         }
 
         /* See if the test is making progress */
@@ -713,11 +794,16 @@ iperf_run_client(struct iperf_test * test)
         }
 
 	if (result > 0) {
-	    if (FD_ISSET(test->ctrl_sck, &read_set)) {
+           if (test->ctrl_sck >= 0 && FD_ISSET(test->ctrl_sck, &read_set)) {
+               // Capture the fd: handling DISPLAY_RESULTS runs iperf_client_end(),
+               // which closes the control socket and sets test->ctrl_sck to -1.
+               // FD_CLR(-1, ...) is undefined behavior (negative fd_set index) and
+               // was observed to SecureFault on rtl872x (fault PC on this line).
+               int ctrl_fd = test->ctrl_sck;
  	        if (iperf_handle_message_client(test) < 0) {
 		    goto cleanup_and_fail;
 		}
-		FD_CLR(test->ctrl_sck, &read_set);
+               FD_CLR(ctrl_fd, &read_set);
 	    }
 	}
 
@@ -807,11 +893,47 @@ iperf_run_client(struct iperf_test * test)
                     iperf_printf(test, "Sender threads stopped\n");
                 }
 
-		/* Yes, done!  Send TEST_END. */
-		test->done = 1;
-		cpu_util(test->cpu_util);
-		test->stats_callback(test);
-		if (iperf_set_send_state(test, TEST_END) != 0)
+       /* Yes, done!  Send TEST_END. */
+       test->done = 1;
+       cpu_util(test->cpu_util);
+       test->stats_callback(test);
+
+       /* Cancel and join ALL worker threads (senders and receivers) before
+        * closing sockets. In reverse mode, the server may still be sending
+        * UDP data that arrives after the test ends - if we don't close the
+        * socket, these packets pile up in the recvmbox and exhaust the
+        * pbuf pool, killing the PPP link. But we must join threads first
+        * to avoid cross-thread close() crashes in lwIP. */
+       SLIST_FOREACH(sp, &test->streams, streams) {
+           sp->done = 1;
+           if (sp->thread_created == 1) {
+               if (sp->socket > -1) {
+                   IPERF_STREAM_CANCEL_SHUTDOWN(sp);
+               }
+               int rc = pthread_cancel(sp->thr);
+               if (rc != 0 && rc != ESRCH) {
+                   i_errno = IEPTHREADCANCEL;
+                   errno = rc;
+                   iperf_err(test, "worker cancel - %s", iperf_strerror(i_errno));
+               }
+               rc = pthread_join(sp->thr, NULL);
+               if (rc != 0 && rc != ESRCH) {
+                   i_errno = IEPTHREADJOIN;
+                   errno = rc;
+                   iperf_err(test, "worker join - %s", iperf_strerror(i_errno));
+               }
+               sp->thread_created = 0;
+           }
+       }
+       /* Now safe to close stream sockets - frees recvmbox pbufs */
+       SLIST_FOREACH(sp, &test->streams, streams) {
+           if (sp->socket > -1) {
+               close(sp->socket);
+               sp->socket = -1;
+           }
+       }
+
+       if (iperf_set_send_state(test, TEST_END) != 0)
                     goto cleanup_and_fail;
 	    }
 	}

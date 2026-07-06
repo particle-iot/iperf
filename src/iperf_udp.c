@@ -339,11 +339,27 @@ iperf_udp_send(struct iperf_stream *sp)
     } else {
         r = Nwrite(sp->socket, sp->buffer, size, Pudp);
     }
+#if defined(IPERF_LWIP)
+    /* Capture before printf() below can clobber errno. */
+    int send_errno = errno;
+#endif /* IPERF_LWIP */
 
     if (r <= 0) {
         --sp->packet_count;     /* Don't count messages that no data was sent from them.
                                  * Allows "resending" a massage with the same numbering */
         if (r < 0) {
+#if defined(IPERF_LWIP)
+            /* Heap exhausted mid-blast: back off hard so the network stack can
+             * drain in-flight pbufs and free memory before we allocate again.
+             * A tight retry re-pins the heap and starves the server's control
+             * socket, collapsing the test ("control socket has closed
+             * unexpectedly"). Backing off self-throttles the sender to a
+             * sustainable rate instead. */
+            if (r == NET_SOFTERROR && (send_errno == ENOMEM || send_errno == ENOBUFS)) {
+                struct timespec ts = { 0, IPERF_SEND_MEMPRESSURE_BACKOFF_MS * 1000000L };
+                nanosleep(&ts, NULL);
+            }
+#endif /* IPERF_LWIP */
             if (r == NET_SOFTERROR && sp->test->debug_level >= DEBUG_LEVEL_INFO)
                 printf("UDP send failed on NET_SOFTERROR. errno=%s\n", strerror(errno));
             return r;
@@ -690,9 +706,19 @@ iperf_udp_connect(struct iperf_test *test)
 
     /* Check and set socket buffer sizes */
     rc = iperf_udp_buffercheck(test, s);
-    if (rc < 0)
+    if (rc < 0) {
 	/* error */
+       /* Close the data socket on every error return below: the caller only
+        * gets -1 back (the fd is lost) and the stream was never registered in
+        * test->streams, so no cleanup path can ever close it. A leaked
+        * connected UDP pcb keeps receiving the server's reverse-mode stream
+        * into its recvmbox with no reader, pinning pbufs until the pool is
+        * exhausted and the (PPP) link starves. */
+       int saved_errno = errno;
+       close(s);
+       errno = saved_errno;
 	return rc;
+    }
 
     if (test->settings->gso)
         iperf_udp_gso(test, s);
@@ -712,8 +738,12 @@ iperf_udp_connect(struct iperf_test *test)
 	    warning(str);
 	    test->settings->socket_bufsize = bufsize;
 	    rc = iperf_udp_buffercheck(test, s);
-	    if (rc < 0)
+           if (rc < 0) {
+               int saved_errno = errno;
+               close(s);
+               errno = saved_errno;
 		return rc;
+           }
 	}
     }
 
@@ -762,6 +792,9 @@ iperf_udp_connect(struct iperf_test *test)
     if (send(s, &buf, sizeof(buf), 0) < 0) {
         // XXX: Should this be changed to IESTREAMCONNECT?
         i_errno = IESTREAMWRITE;
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
         return -1;
     }
 
@@ -775,6 +808,9 @@ iperf_udp_connect(struct iperf_test *test)
     do {
         if ((sz = recv(s, &buf, sizeof(buf), 0)) < 0) {
             i_errno = IESTREAMREAD;
+            int saved_errno = errno;
+            close(s);
+            errno = saved_errno;
             return -1;
         }
         if (test->debug) {
@@ -785,12 +821,14 @@ iperf_udp_connect(struct iperf_test *test)
 
     if (buf != UDP_CONNECT_REPLY  && buf != LEGACY_UDP_CONNECT_REPLY) {
         i_errno = IESTREAMREAD;
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
         return -1;
     }
 
     return s;
 }
-
 
 /* iperf_udp_init
  *

@@ -150,13 +150,13 @@ iperf_server_listen(struct iperf_test *test)
 }
 
 int
-iperf_accept(struct iperf_test *test)
-{
-    int s;
-    int ret = -1;
-    signed char rbuf = ACCESS_DENIED;
-    socklen_t len;
-    struct sockaddr_storage addr;
+ iperf_accept(struct iperf_test *test)
+ {
+     int s;
+     int ret = -1;
+     signed char rbuf = ACCESS_DENIED;
+     socklen_t len;
+     struct sockaddr_storage addr;
 
     len = sizeof(addr);
     if ((s = accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
@@ -167,12 +167,31 @@ iperf_accept(struct iperf_test *test)
     if (test->ctrl_sck == -1) {
         /* Server free, accept new client */
         test->ctrl_sck = s;
+        // RST-on-close so the control PCB is freed immediately at teardown (see
+        // iperf_tcp_linger_reset) - the many short-lived server connections would
+        // otherwise exhaust the tiny lwIP TCP PCB pool.
+        iperf_tcp_linger_reset(test->ctrl_sck);
         // set TCP_NODELAY for lower latency on control messages
         int flag = 1;
         if (setsockopt(test->ctrl_sck, IPPROTO_TCP, TCP_NODELAY, (char *) &flag, sizeof(int))) {
             i_errno = IESETNODELAY;
             goto error_handling;
         }
+
+#if defined(SO_SNDTIMEO)
+        {
+            /* Bound control-channel sends (mirrors the client-side fix in
+             * iperf_connect). Under memory exhaustion - e.g. a reverse-mode
+             * UDP test saturating the PPP TX path - a blocking send on this
+             * socket never completes and the server thread hangs forever, so
+             * it can never get back to accepting new clients. With a timeout
+             * the send fails, the test errors out and cleanup_server runs. */
+            struct timeval snd_tv;
+            snd_tv.tv_sec = 10;
+            snd_tv.tv_usec = 0;
+            setsockopt(test->ctrl_sck, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        }
+#endif
 
 #if defined(HAVE_TCP_USER_TIMEOUT)
         int opt;
@@ -250,6 +269,7 @@ iperf_handle_message_server(struct iperf_test *test)
         if (rval == 0) {
             iperf_err(test, "the client has unexpectedly closed the connection");
             i_errno = IECTRLCLOSE;
+            test->done = 1;
             iperf_set_test_state(test, IPERF_DONE);
             return 0;
         } else {
@@ -280,16 +300,23 @@ iperf_handle_message_server(struct iperf_test *test)
                     sp->thread_created = 0;
                 }
             }
-            /* Streams are closed in cleanup_server() after the results are exchanged and displayed */
+            /* Close stream sockets immediately to free recvmbox pbufs.
+             * Without this, the PBUF_POOL stays exhausted from the test's
+             * RX data and the control connection can't send results. */
             SLIST_FOREACH(sp, &test->streams, streams) {
-                FD_CLR(sp->socket, &test->read_set);
-                FD_CLR(sp->socket, &test->write_set);
+                if (sp->socket > -1) {
+                    FD_CLR(sp->socket, &test->read_set);
+                    FD_CLR(sp->socket, &test->write_set);
+                    close(sp->socket);
+                    sp->socket = -1;
+                }
             }
             test->reporter_callback(test);
             if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
                 return -1;
-            if (iperf_exchange_results(test) < 0)
+            if (iperf_exchange_results(test) < 0) {
                 return -1;
+            }
             if (iperf_set_send_state(test, DISPLAY_RESULTS) != 0)
                 return -1;
             if (test->on_test_finish)
@@ -322,9 +349,14 @@ iperf_handle_message_server(struct iperf_test *test)
                 }
             }
             SLIST_FOREACH(sp, &test->streams, streams) {
-                FD_CLR(sp->socket, &test->read_set);
-                FD_CLR(sp->socket, &test->write_set);
-                close(sp->socket);
+                // Streams may already be closed (socket == -1) by the TEST_END
+                // path; FD_CLR(-1)/close(-1) on them is undefined behavior.
+                if (sp->socket > -1) {
+                    FD_CLR(sp->socket, &test->read_set);
+                    FD_CLR(sp->socket, &test->write_set);
+                    close(sp->socket);
+                    sp->socket = -1;
+                }
             }
             iperf_set_test_state(test, IPERF_DONE);
             break;
@@ -378,7 +410,8 @@ server_timer_proc(TimerClientData client_data, struct iperf_time *nowP)
         }
         iperf_free_stream(sp);
     }
-    close(test->ctrl_sck);
+    /* Flush the error messages written above before close() RSTs the peer. */
+    iperf_sync_close_socket(test->ctrl_sck);
     test->ctrl_sck = -1;
 }
 
@@ -611,6 +644,11 @@ iperf_run_server(struct iperf_test *test)
     int64_t timeout_us;
     int64_t rcv_timeout_us;
     int32_t err;
+#if defined(IPERF_LWIP)
+    /* Consecutive transient (ENOMEM/ENOBUFS) select() failures; see the retry
+     * logic below. Reset whenever select() succeeds. */
+    int select_transient_fails = 0;
+#endif /* IPERF_LWIP */
 
     if (test->logfile) {
         if (iperf_open_logfile(test) < 0)
@@ -657,6 +695,13 @@ iperf_run_server(struct iperf_test *test)
 
     while (test->state != IPERF_DONE) {
 
+    // External interrupt (e.g. IperfServer::stop())
+    if (test->done) {
+        cleanup_server(test);
+        iperf_set_test_state(test, IPERF_DONE);
+        break;
+    }
+
     // Check if average transfer rate was exceeded (condition set in the callback routines)
 	if (test->bitrate_limit_exceeded) {
         i_errno = IETOTALRATE;
@@ -692,7 +737,8 @@ iperf_run_server(struct iperf_test *test)
         // Ensure select() will timeout to allow handling error cases that require server restart
         if (test->state == IPERF_START) {       // In idle mode server may need to restart
             if (timeout == NULL && test->settings->idle_timeout > 0) {
-                used_timeout.tv_sec = test->settings->idle_timeout;
+                // Cap select timeout at 1s to allow prompt response to test->done
+                used_timeout.tv_sec = 1;
                 used_timeout.tv_usec = 0;
                 timeout = &used_timeout;
             }
@@ -716,10 +762,29 @@ iperf_run_server(struct iperf_test *test)
 
         result = select(test->max_fd + 1, &read_set, &write_set, NULL, timeout);
         if (result < 0 && errno != EINTR) {
+#if defined(IPERF_LWIP)
+            /* Under heavy load a RAM-constrained device can momentarily exhaust
+             * the heap; lwIP's select() then returns -1 with ENOMEM/ENOBUFS
+             * because it can't allocate its internal signalling. Retry a bounded
+             * number of consecutive times, yielding briefly to let the data path
+             * drain and free pbufs, before giving up - otherwise a transient
+             * allocation failure tears the whole server down. */
+            if ((errno == ENOMEM || errno == ENOBUFS) &&
+                    ++select_transient_fails <= IPERF_SELECT_MAX_TRANSIENT_FAILS) {
+                struct timespec ts = { 0, IPERF_SELECT_RETRY_DELAY_MS * 1000000L };
+                nanosleep(&ts, NULL);
+                continue;
+            }
+#endif /* IPERF_LWIP */
             cleanup_server(test);
             i_errno = IESELECT;
             return -1;
-        } else if (result == 0) {
+        }
+#if defined(IPERF_LWIP)
+        /* select() succeeded (or was EINTR): clear the transient-failure count. */
+        select_transient_fails = 0;
+#endif /* IPERF_LWIP */
+        if (result == 0) {
             /*
              * If nothing was received during the specified time (per
              * state) then probably something got stuck either at the
@@ -797,16 +862,21 @@ iperf_run_server(struct iperf_test *test)
                     }
                 }
             }
-            if (FD_ISSET(test->ctrl_sck, &read_set)) {
+            // ctrl_sck is -1 while listening (before accept): FD_ISSET(-1)/FD_CLR(-1)
+            // are undefined behavior (negative fd_set index) - the client-side
+            // equivalent SecureFaulted on rtl872x. Capture the fd in case the
+            // handler closes and nulls it.
+            if (test->ctrl_sck >= 0 && FD_ISSET(test->ctrl_sck, &read_set)) {
+                int ctrl_fd = test->ctrl_sck;
                 if (iperf_handle_message_server(test) < 0) {
 		    cleanup_server(test);
                     return -1;
 		}
-                FD_CLR(test->ctrl_sck, &read_set);
+                FD_CLR(ctrl_fd, &read_set);
             }
 
             if (test->state == CREATE_STREAMS) {
-                if (FD_ISSET(test->prot_listener, &read_set)) {
+                if (test->prot_listener >= 0 && FD_ISSET(test->prot_listener, &read_set)) {
 
                     if ((s = test->protocol->accept(test)) < 0) {
 			cleanup_server(test);
