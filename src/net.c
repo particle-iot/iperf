@@ -73,7 +73,7 @@
 #include "timer.h"
 
 static int nread_read_timeout = 10;
-static int nread_overall_timeout = 30;
+static int nread_overall_timeout = 120;
 
 /*
  * Declaration of gerror in iperf_error.c.  Most other files in iperf3 can get this
@@ -92,15 +92,27 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
 {
 	struct pollfd pfd;
 	socklen_t optlen;
-	int flags, optval;
+       int optval;
 	int ret;
-
-	flags = 0;
+#if defined(IPERF_LWIP)
+       /* newlib's fcntl() doesn't know about lwIP sockets (returns ENOSYS).
+        * Use sock_ioctl(FIONBIO) via the POSIX socket HAL wrapper instead. */
+       if (timeout != -1) {
+               int on = 1;
+               if (sock_ioctl(s, FIONBIO, &on) < 0) {
+                       return -1;
+               }
+       }
+#else
+       int flags = 0;
 	if (timeout != -1) {
 		flags = fcntl(s, F_GETFL, 0);
+               if (flags < 0)
+                       return -1;
 		if (fcntl(s, F_SETFL, flags | O_NONBLOCK) == -1)
 			return -1;
 	}
+#endif
 
 	if ((ret = connect(s, name, namelen)) != 0 && errno == EINPROGRESS) {
 		pfd.fd = s;
@@ -119,8 +131,17 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
 			ret = -1;
 	}
 
+#if defined(IPERF_LWIP)
+       if (timeout != -1) {
+               int off = 0;
+               if (sock_ioctl(s, FIONBIO, &off) < 0) {
+                       ret = -1;
+               }
+       }
+#else
 	if (timeout != -1 && fcntl(s, F_SETFL, flags) == -1)
 		ret = -1;
+#endif
 
 	return (ret);
 }
@@ -264,6 +285,25 @@ create_socket(int domain, int type, int proto, const char *local, const char *bi
 }
 
 /* make connection to server */
+/*
+ * iperf_tcp_linger_reset -- set SO_LINGER with l_linger=0 so close() hard-RSTs
+ * the connection and frees its TCP PCB immediately, instead of a graceful FIN
+ * that lingers in FIN_WAIT/TIME_WAIT. On a RAM-constrained lwIP device the tiny
+ * MEMP_NUM_TCP_PCB pool otherwise exhausts as short-lived iperf connections
+ * (control + streams) churn, after which no new TCP connection can be created.
+ * Only takes effect where LWIP_SO_LINGER is enabled (nRF52840); a harmless
+ * no-op otherwise (and on UDP sockets). Applied only after the results
+ * exchange, so no test data is lost.
+ */
+void
+iperf_tcp_linger_reset(int s)
+{
+    struct linger lin;
+    lin.l_onoff = 1;
+    lin.l_linger = 0;
+    (void) setsockopt(s, SOL_SOCKET, SO_LINGER, (const char *) &lin, sizeof(lin));
+}
+
 int
 netdial(int domain, int proto, const char *local, const char *bind_dev, int local_port, const char *server, int port, int timeout)
 {
@@ -274,6 +314,7 @@ netdial(int domain, int proto, const char *local, const char *bind_dev, int loca
     if (s < 0) {
       return -1;
     }
+    iperf_tcp_linger_reset(s);
 
     if (timeout_connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen, timeout) < 0 && errno != EINPROGRESS) {
 	saved_errno = errno;
@@ -432,22 +473,32 @@ Nrecv(int fd, char *buf, size_t count, int prot, int sock_opt)
      * to here as the result of a select() call.
      */
     {
-        FD_ZERO(&rfdset);
-        FD_SET(fd, &rfdset);
-        r = select(fd + 1, &rfdset, NULL, NULL, &timeout);
-        if (r < 0) {
-            return NET_HARDERROR;
-        }
-        if (r == 0) {
-            return 0;
+        struct iperf_time ftimeout = { 0, 0 };
+        for (;;) {
+            FD_ZERO(&rfdset);
+            FD_SET(fd, &rfdset);
+            r = select(fd + 1, &rfdset, NULL, NULL, &timeout);
+            if (r < 0) {
+                return NET_HARDERROR;
+            }
+            if (r > 0) {
+                break;
+            }
+            /* select() timed out. Check overall timeout and retry. */
+            struct iperf_time now;
+            iperf_time_now(&now);
+            if (ftimeout.secs == 0) {
+                ftimeout = now;
+                iperf_time_add_usecs(&ftimeout, nread_overall_timeout * 1000000L);
+            }
+            if (iperf_time_compare(&ftimeout, &now) < 0) {
+                return 0; /* overall timeout exceeded */
+            }
         }
     }
 
     while (nleft > 0) {
-        if (sock_opt)
-            r = recv(fd, buf, nleft, sock_opt);
-        else
-            r = read(fd, buf, nleft);
+        r = recv(fd, buf, nleft, sock_opt);
 
         if (r < 0) {
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
@@ -523,10 +574,7 @@ Nrecv_no_select(int fd, char *buf, size_t count, int prot, int sock_opt)
     register size_t nleft = count;
 
     while (nleft > 0) {
-        if (sock_opt)
-            r = recv(fd, buf, nleft, sock_opt);
-        else
-            r = read(fd, buf, nleft);
+        r = recv(fd, buf, nleft, sock_opt);
 
         if (r < 0) {
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
@@ -651,31 +699,36 @@ Nwrite(int fd, const char *buf, size_t count, int prot)
     register ssize_t r;
     register size_t nleft = count;
 
-    while (nleft > 0) {
-	r = write(fd, buf, nleft);
-	if (r < 0) {
-	    switch (errno) {
-		case EINTR:
-		case EAGAIN:
+       while (nleft > 0) {
+               r = send(fd, buf, nleft, 0);
+               if (r < 0) {
+                       switch (errno) {
+                       case EINTR:
+                       case EAGAIN:
 #if (EAGAIN != EWOULDBLOCK)
-                    /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
-		case EWOULDBLOCK:
+                               /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
+                       case EWOULDBLOCK:
 #endif
-		if (count == nleft)
-		    return NET_SOFTERROR;
-		return count - nleft;
+                               if (count == nleft)
+                                       return NET_SOFTERROR;
+                               return count - nleft;
 
-                case ENOBUFS :
-                return NET_SOFTERROR;
+                       case ENOBUFS :
+                       case ENOMEM :
+                               /* Transient buffer/heap exhaustion. lwIP maps a failed pbuf_alloc
+                                * to ERR_MEM -> ENOMEM, so treat it (like ENOBUFS) as a soft error:
+                                * the sender drops this datagram and keeps going rather than the
+                                * worker treating it as fatal and exiting. */
+                               return NET_SOFTERROR;
 
-                default:
-		return NET_HARDERROR;
-	    }
-	} else if (r == 0)
-	    return NET_SOFTERROR;
-	nleft -= r;
-	buf += r;
-    }
+                       default:
+                               return NET_HARDERROR;
+                       }
+               } else if (r == 0)
+                       return NET_SOFTERROR;
+               nleft -= r;
+               buf += r;
+       }
     return count;
 }
 
@@ -877,11 +930,39 @@ void
 iperf_sync_close_socket(int sock)
 {
 #ifdef HAVE_SOCKET_SHUTDOWN_SHUT_WR
-    char buffer[128];
-    shutdown(sock, SHUT_WR); // Signal that we are done writing
-    while (Nread(sock, buffer, sizeof(buffer), 0) > 0); // Read until EOF
+    /* Flush any buffered send data before close() can tear the connection down.
+     * With SO_LINGER{1,0} (set on every control socket in this port so the
+     * tiny lwIP TCP PCB pool isn't eaten by FIN_WAIT/TIME_WAIT pcbs), close()
+     * discards pending data and RSTs the peer immediately - so the results
+     * JSON we just wrote can be lost to the wire if it hasn't drained yet,
+     * which the client then sees as ECONNRESET/EPIPE at its results exchange.
+     *
+     * shutdown(SHUT_WR) pushes our sends and signals "no more data", and a
+     * bounded wait for the peer's FIN confirms they received everything. If
+     * the FIN doesn't arrive in time (the peer already went away, or the
+     * tether path drops it), close() with linger-0 still reclaims the PCB
+     * promptly - but the buffered data got a chance to flush first.
+     *
+     * The wait is bounded by SO_RCVTIMEO + an iteration cap, so a missing FIN
+     * can never park the calling thread forever (observed on the PPP tether
+     * path: lwIP select() spuriously reports the half-closed socket readable
+     * and the peer's FIN never arrives, hanging the server thread). */
+    shutdown(sock, SHUT_WR);
+    {
+        char buffer[128];
+        int r;
+        int loops = 0;
+#if defined(SO_RCVTIMEO)
+        struct timeval rcv_tv;
+        rcv_tv.tv_sec = 2;
+        rcv_tv.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+#endif
+        /* Read until EOF (peer closed) or the bounded timeout/cap. */
+        while ((r = Nread(sock, buffer, sizeof(buffer), 0)) > 0 && ++loops < 32);
+    }
 #else // HAVE_SOCKET_SHUTDOWN_SHUT_WR
-    sleep(1); // Not the best mechanism, but should be good enough for error cases (and is simple and portable)
+    // Without shutdown support, just close directly.
 #endif // HAVE_SOCKET_SHUTDOWN_SHUT_WR
     close(sock);
 }

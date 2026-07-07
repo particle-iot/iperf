@@ -30,6 +30,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <setjmp.h>
+
 #include "iperf.h"
 #include "iperf_api.h"
 
@@ -64,6 +66,12 @@ iperf_err(struct iperf_test *test, const char *format, ...)
             perror("iperf_err: pthread_mutex_lock");
         }
 
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+	if (ct) {
+	    iperf_output(test, "%s", ct);
+	}
+	iperf_output(test, "iperf3: %s\n", str);
+#else
 	if (test != NULL && test->outfile != NULL && test->outfile != stdout) {
 	    if (ct) {
 		fprintf(test->outfile, "%s", ct);
@@ -76,6 +84,7 @@ iperf_err(struct iperf_test *test, const char *format, ...)
 	    }
 	    fprintf(stderr, "iperf3: %s\n", str);
 	}
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 
         if (test != NULL && pthread_mutex_unlock(&(test->print_mutex)) != 0) {
             perror("iperf_err: pthread_mutex_unlock");
@@ -133,6 +142,12 @@ iperf_exit(struct iperf_test *test, int exit_code, const char *format, va_list a
             perror("iperf_errexit: pthread_mutex_lock");
         }
 
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+	if (ct) {
+	    iperf_output(test, "%s", ct);
+	}
+	iperf_output(test, "iperf3: %s\n", str);
+#else
 	if (test && test->outfile && test->outfile != stdout) {
 	    if (ct) {
 		fprintf(test->outfile, "%s", ct);
@@ -145,6 +160,7 @@ iperf_exit(struct iperf_test *test, int exit_code, const char *format, va_list a
 	    }
 	    fprintf(stderr, "iperf3: %s\n", str);
 	}
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 
         if (test != NULL && pthread_mutex_unlock(&(test->print_mutex)) != 0) {
             perror("iperf_errexit: pthread_mutex_unlock");
@@ -154,7 +170,15 @@ iperf_exit(struct iperf_test *test, int exit_code, const char *format, va_list a
     va_end(argp);
     if (test)
         iperf_delete_pidfile(test);
+#if defined(IPERF_NO_EXIT)
+    if (test != NULL && test->exit_jmp_buf != NULL) {
+        longjmp(*(jmp_buf *)test->exit_jmp_buf, exit_code == 0 ? 1 : exit_code);
+    }
+    /* No recovery point registered */
+    abort();
+#else
     exit(exit_code);
+#endif /* IPERF_NO_EXIT */
 }
 
 int i_errno = 0;

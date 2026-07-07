@@ -135,6 +135,9 @@ iperf_tcp_accept(struct iperf_test * test)
         i_errno = IESTREAMCONNECT;
         return -1;
     }
+    // RST-on-close so this stream's TCP PCB is freed immediately at teardown,
+    // instead of lingering and exhausting the small lwIP PCB pool.
+    iperf_tcp_linger_reset(s);
 #if defined(HAVE_SO_MAX_PACING_RATE)
     /* If fq socket pacing is specified, enable it. */
 
@@ -336,11 +339,15 @@ iperf_tcp_listen(struct iperf_test *test)
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
-	errno = saved_errno;
-	i_errno = IESETBUF;
-	return -1;
+	if (errno != ENOPROTOOPT && errno != EOPNOTSUPP) {
+	    saved_errno = errno;
+	    close(s);
+	    errno = saved_errno;
+	    i_errno = IESETBUF;
+	    return -1;
+	}
+	/* Socket buffer sizes are not supported, cannot read back */
+	sndbuf_actual = 0;
     }
     if (test->debug) {
 	printf("SNDBUF is %u, expecting %u\n", sndbuf_actual, test->settings->socket_bufsize);
@@ -354,11 +361,15 @@ iperf_tcp_listen(struct iperf_test *test)
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
-	errno = saved_errno;
-	i_errno = IESETBUF;
-	return -1;
+	if (errno != ENOPROTOOPT && errno != EOPNOTSUPP) {
+	    saved_errno = errno;
+	    close(s);
+	    errno = saved_errno;
+	    i_errno = IESETBUF;
+	    return -1;
+	}
+	/* Socket buffer sizes are not supported, cannot read back */
+	rcvbuf_actual = 0;
     }
     if (test->debug) {
 	printf("RCVBUF is %u, expecting %u\n", rcvbuf_actual, test->settings->socket_bufsize);
@@ -406,6 +417,9 @@ iperf_tcp_connect(struct iperf_test *test)
 	i_errno = IESTREAMCONNECT;
 	return -1;
     }
+    // RST-on-close so this stream's TCP PCB is freed immediately at teardown,
+    // instead of lingering and exhausting the small lwIP PCB pool.
+    iperf_tcp_linger_reset(s);
 
     /* Set socket options */
     if (test->no_delay) {
@@ -463,41 +477,49 @@ iperf_tcp_connect(struct iperf_test *test)
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
+#if defined(IPERF_LWIP)
+        sndbuf_actual = 0; /* lwIP may not support getsockopt(SO_SNDBUF) */
+#else
 	saved_errno = errno;
 	close(s);
 	freeaddrinfo(server_res);
 	errno = saved_errno;
 	i_errno = IESETBUF;
 	return -1;
+#endif
     }
     if (test->debug) {
 	printf("SNDBUF is %u, expecting %u\n", sndbuf_actual, test->settings->socket_bufsize);
     }
-    if (test->settings->socket_bufsize && test->settings->socket_bufsize > sndbuf_actual) {
+    if (test->settings->socket_bufsize && sndbuf_actual > 0 && test->settings->socket_bufsize > sndbuf_actual) {
         close(s);
         freeaddrinfo(server_res);
 	i_errno = IESETBUF2;
-	return -1;
+        return -1;
     }
 
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
+#if defined(IPERF_LWIP)
+        rcvbuf_actual = 0; /* lwIP may not support getsockopt(SO_RCVBUF) */
+#else
 	saved_errno = errno;
 	close(s);
 	freeaddrinfo(server_res);
 	errno = saved_errno;
 	i_errno = IESETBUF;
 	return -1;
+#endif
     }
     if (test->debug) {
 	printf("RCVBUF is %u, expecting %u\n", rcvbuf_actual, test->settings->socket_bufsize);
     }
-    if (test->settings->socket_bufsize && test->settings->socket_bufsize > rcvbuf_actual) {
+    if (test->settings->socket_bufsize && rcvbuf_actual > 0 && test->settings->socket_bufsize > rcvbuf_actual) {
         close(s);
         freeaddrinfo(server_res);
 	i_errno = IESETBUF2;
-	return -1;
+        return -1;
     }
 
     if (test->json_output) {

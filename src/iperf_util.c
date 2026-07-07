@@ -57,6 +57,24 @@
  */
 int readentropy(void *out, size_t outsize)
 {
+#if defined(HAVE_GETENTROPY)
+    size_t pos;
+    size_t chunk;
+
+    /* getentropy() reads at most 256 bytes per call */
+    for (pos = 0; pos < outsize; pos += chunk) {
+        chunk = outsize - pos;
+        if (chunk > 256)
+            chunk = 256;
+        if (getentropy((char *)out + pos, chunk) != 0) {
+            iperf_errexit(NULL, "error - failed to read entropy: %s\n",
+                          strerror(errno));
+        }
+    }
+    return 0;
+}
+#else /* !HAVE_GETENTROPY */
+{
     static FILE *frandom;
     static const char rndfile[] = "/dev/urandom";
 
@@ -77,6 +95,7 @@ int readentropy(void *out, size_t outsize)
     }
     return 0;
 }
+#endif /* HAVE_GETENTROPY */
 
 
 /*
@@ -480,6 +499,12 @@ cJSON * iperf_cJSON_GetObjectItemType(cJSON * j, char * item_string, int expecte
 void
 iperf_dump_fdset(FILE *fp, const char *str, int nfds, fd_set *fds)
 {
+#if defined(IPERF_OUTPUT_CALLBACK_ONLY)
+    (void) fp;
+    (void) str;
+    (void) nfds;
+    (void) fds;
+#else
     int fd;
     int comma;
 
@@ -494,6 +519,7 @@ iperf_dump_fdset(FILE *fp, const char *str, int nfds, fd_set *fds)
 	}
     }
     fprintf(fp, "]\n");
+#endif /* IPERF_OUTPUT_CALLBACK_ONLY */
 }
 
 /*
